@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex">
-<title>TV microphone test 2</title>
+<title>TV microphone test 3</title>
 <style>
   * { box-sizing: border-box; }
   body { margin: 0; padding: 2.5vh 4vw; background: #10141a; color: #eef2f6;
@@ -24,7 +24,7 @@
 </style>
 </head>
 <body>
-<h1>TV microphone test 2</h1>
+<h1>TV microphone test 3</h1>
 <div id="mics"><button id="find" autofocus>Find microphones</button></div>
 <div><button id="play1" disabled>Play back my voice</button><button id="play2" disabled>Play back, second way</button></div>
 <div id="verdict">Press "Find microphones".</div>
@@ -39,7 +39,8 @@ var ASK_MS = 30000, QUIET_MS = 3000, TALK_MS = 6000, HOLD_MS = 10000;
 var SILENT = 0.0001;       // below this is digital silence, not a quiet room
 var CLEAR_DB = 10;         // speech this far above the room noise is usable
 var RAW = { echoCancellation: false, noiseSuppression: false, autoGainControl: false };
-var ctx = null, take = null, busy = false;
+var ctx = null, take = null, busy = false, held = 0;
+var inApp = !!window.tizen;
 
 function log(line) { $('log').textContent += line + '\n'; window.scrollTo(0, document.body.scrollHeight); }
 function say(text, cls) { $('verdict').textContent = text; $('verdict').className = cls || ''; }
@@ -68,12 +69,14 @@ async function wake() {
 async function find() {
   $('log').textContent = '';
   log('System: ' + (navigator.userAgent.match(/Tizen [\d.]+/) || ['not a Samsung TV'])[0] + ', ' +
-      (navigator.userAgent.match(/Chrome\/\d+/) || ['?'])[0]);
+      (navigator.userAgent.match(/Chrome\/\d+/) || ['?'])[0] + ', running as: ' +
+      (location.protocol === 'https:' ? 'web page' : 'inside the app') + (inApp ? ' (Samsung app functions available)' : ''));
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { say('This browser offers no microphone.', 'bad'); log('CODE: NO-API'); return; }
   await wake();
   say('Allow the microphone if the TV asks.', 'busy');
-  // Names are hidden until the microphone has been allowed once.
-  stop(await open(true));
+  if (inApp) await askSamsung();
+  // Names are hidden until the microphone has been allowed once. If this fails, a named microphone may still open.
+  try { stop(await open(true)); } catch (e) { log('Default microphone: ' + e.name + ': ' + e.message); if (/NotAllowed|Security|Timeout/.test(e.name)) throw e; }
   var mics = (await navigator.mediaDevices.enumerateDevices()).filter(function (d) { return d.kind === 'audioinput'; });
   if (!mics.length) { say('The TV lists no microphones.', 'bad'); log('CODE: NO-MICS'); return; }
   $('mics').innerHTML = '';
@@ -88,12 +91,27 @@ async function find() {
   say('Choose a microphone to test.');
 }
 
+// An installed app may have to ask the system for the microphone, besides the page's own request.
+async function askSamsung() {
+  if (window.tizen && tizen.ppm) {
+    for (var name of ['mediacapture', 'recorder']) {
+      var answer = await Promise.race([wait(ASK_MS).then(function () { return 'no answer'; }), new Promise(function (done) {
+        try { tizen.ppm.requestPermission('http://tizen.org/privilege/' + name, done, function (e) { done(e.name + ' ' + e.message); }); }
+        catch (e) { done(e.name + ' ' + e.message); }
+      })]);
+      log('Permission ' + name + ': ' + answer);
+    }
+  } else log('Permission request: not offered by this TV');
+}
+
 async function test(mic, number) {
   await wake();
   take = null;
   var remote = /bluetooth|remote/i.test(mic.label), notes = [];
   say('Opening the microphone...', 'busy');
-  var stream = await open(Object.assign({ deviceId: { exact: mic.deviceId } }, RAW));
+  var one = { deviceId: { exact: mic.deviceId } }, stream;
+  try { stream = await open(Object.assign({}, one, RAW)); }
+  catch (e) { log('Test ' + number + ' first try: ' + e.name + ': ' + e.message); stream = await open(one); }
   var track = stream.getAudioTracks()[0];
   var began = Date.now(), at = function (what) { notes.push(what + ' at ' + ((Date.now() - began) / 1000).toFixed(1) + 's'); };
   track.onmute = function () { at('muted'); };
@@ -195,9 +213,23 @@ async function guard(job) {
 $('find').onclick = function () { guard(find); };
 $('play1').onclick = function () { guard(play1); };
 $('play2').onclick = function () { guard(play2); };
-// Shows whether any remote button, including the mic button, reaches a page.
+// Arrow keys move between buttons, since an app may have no pointer. Back leaves the page.
+function move(step) {
+  var all = Array.prototype.filter.call(document.querySelectorAll('button'), function (b) { return !b.disabled; });
+  if (all.length) all[(all.indexOf(document.activeElement) + step + all.length) % all.length].focus();
+}
+// Shows whether any remote button, including the mic button, reaches a page, and whether letting go does too.
+var MIC_KEY = 10224;
 window.addEventListener('keydown', function (e) {
-  if ([13, 37, 38, 39, 40].indexOf(e.keyCode) < 0 && !e.repeat) log('Remote button reached the page: ' + (e.key || '?') + ' (' + e.keyCode + ')');
+  var k = e.keyCode;
+  if (k === 37 || k === 38) { move(-1); e.preventDefault(); }
+  else if (k === 39 || k === 40) { move(1); e.preventDefault(); }
+  else if (k === 10009) history.back();
+  else if (k !== 13 && !e.repeat) log('Remote button reached the page: ' + (e.key || '?') + ' (' + k + ')');
+  if (k === MIC_KEY && !held) held = Date.now();
+});
+window.addEventListener('keyup', function (e) {
+  if (e.keyCode === MIC_KEY) { log('Mic button released after ' + (held ? ((Date.now() - held) / 1000).toFixed(1) : '?') + 's'); held = 0; }
 });
 </script>
 </body>
