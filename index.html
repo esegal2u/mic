@@ -4,165 +4,200 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex">
-<title>TV microphone test</title>
+<title>TV microphone test 2</title>
 <style>
   * { box-sizing: border-box; }
-  body { margin: 0; padding: 3vh 4vw; background: #10141a; color: #eef2f6;
-         font: 2.6vh/1.45 system-ui, -apple-system, sans-serif; }
-  h1 { font-size: 4vh; margin: 0 0 2vh; }
-  button { font: inherit; font-size: 3.4vh; font-weight: 600; padding: 1.6vh 3vw; margin-right: 1vw;
+  body { margin: 0; padding: 2.5vh 4vw; background: #10141a; color: #eef2f6;
+         font: 2.8vh/1.4 system-ui, -apple-system, sans-serif; }
+  h1 { font-size: 3.6vh; margin: 0 0 1.6vh; }
+  button { font: inherit; font-size: 3vh; font-weight: 600; padding: 1.4vh 2vw; margin: 0 1vw 1.2vh 0;
            border: .5vh solid transparent; border-radius: 1.2vh; background: #2f7de1; color: #fff; }
   button:focus { outline: none; border-color: #fff; }
   button:disabled { background: #3a434f; color: #98a4b1; }
-  #verdict { font-size: 4.4vh; font-weight: 700; margin: 2.5vh 0 1.5vh; min-height: 6vh; }
+  #verdict { font-size: 4.6vh; line-height: 1.2; font-weight: 700; margin: 1.4vh 0; min-height: 5.6vh; }
   .good { color: #5fe08a; } .bad { color: #ff8f7a; } .busy { color: #ffd36b; }
-  #bar { height: 5vh; background: #232b35; border-radius: 1vh; overflow: hidden; }
+  #bar { height: 4vh; background: #232b35; border-radius: 1vh; overflow: hidden; }
   #fill { height: 100%; width: 0; background: #5fe08a; }
-  #level { margin: .8vh 0 2vh; color: #b5c0cc; }
-  pre { font: 2.1vh/1.5 ui-monospace, Menlo, monospace; white-space: pre-wrap; margin: 0;
-        background: #1a212a; border-radius: 1vh; padding: 1.6vh 1.6vw; }
+  canvas { display: block; width: 100%; height: 14vh; margin: 1.4vh 0; background: #1a212a; border-radius: 1vh; }
+  pre { font: 2.4vh/1.45 ui-monospace, Menlo, monospace; white-space: pre-wrap; margin: 0;
+        background: #1a212a; border-radius: 1vh; padding: 1.4vh 1.4vw; }
 </style>
 </head>
 <body>
-<h1>TV microphone test</h1>
-<button id="start" autofocus>Start test</button><button id="replay" disabled>Play back my voice</button>
-<div id="verdict">Press OK on "Start test", then keep talking.</div>
+<h1>TV microphone test 2</h1>
+<div id="mics"><button id="find" autofocus>Find microphones</button></div>
+<div><button id="play1" disabled>Play back my voice</button><button id="play2" disabled>Play back, second way</button></div>
+<div id="verdict">Press "Find microphones".</div>
 <div id="bar"><div id="fill"></div></div>
-<div id="level">Level: -</div>
+<canvas id="wave" width="1600" height="150"></canvas>
 <pre id="log"></pre>
 <audio id="player"></audio>
 <script>
 'use strict';
 var $ = function (id) { return document.getElementById(id); };
-var LISTEN_MS = 5000;      // how long each attempt listens
-var ASK_MS = 30000;        // how long to wait for the permission answer
-var HEARD = 0.01;          // peak above this counts as sound
-var SILENT = 0.0001;       // peak below this is digital silence, not a quiet room
-var ctx = null, recording = null;
+var ASK_MS = 30000, QUIET_MS = 3000, TALK_MS = 6000, HOLD_MS = 10000;
+var SILENT = 0.0001;       // below this is digital silence, not a quiet room
+var CLEAR_DB = 10;         // speech this far above the room noise is usable
+var RAW = { echoCancellation: false, noiseSuppression: false, autoGainControl: false };
+var ctx = null, take = null, busy = false;
 
 function log(line) { $('log').textContent += line + '\n'; window.scrollTo(0, document.body.scrollHeight); }
-function verdict(text, cls) { $('verdict').textContent = text; $('verdict').className = cls || ''; }
+function say(text, cls) { $('verdict').textContent = text; $('verdict').className = cls || ''; }
 function wait(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
-function show(peak) {
-  // Logarithmic, so quiet speech still visibly moves the bar.
-  var db = 20 * Math.log10(Math.max(peak, 0.00001));
-  $('fill').style.width = Math.max(0, Math.min(100, (db + 70) / 70 * 100)) + '%';
+function db(x) { return 20 * Math.log10(Math.max(x, 0.00001)); }
+function meter(peak) { $('fill').style.width = Math.max(0, Math.min(100, (db(peak) + 70) / 70 * 100)) + '%'; }
+function stop(stream) { stream.getTracks().forEach(function (t) { t.stop(); }); }
+function lock(on) {
+  busy = on;
+  document.querySelectorAll('button').forEach(function (b) { b.disabled = on; });
+  if (!on) $('play1').disabled = $('play2').disabled = !(take && take.peak >= SILENT);
 }
 
 function open(audio) {
   var late = false;
-  var ask = navigator.mediaDevices.getUserMedia({ audio: audio, video: false }).then(function (s) {
-    if (late) s.getTracks().forEach(function (t) { t.stop(); });
-    return s;
-  });
-  var limit = wait(ASK_MS).then(function () {
-    late = true;
-    var e = new Error('no answer from the TV after ' + ASK_MS / 1000 + ' seconds'); e.name = 'Timeout'; throw e;
-  });
-  return Promise.race([ask, limit]);
+  var ask = navigator.mediaDevices.getUserMedia({ audio: audio, video: false }).then(function (s) { if (late) stop(s); return s; });
+  return Promise.race([ask, wait(ASK_MS).then(function () {
+    late = true; var e = new Error('no answer from the TV'); e.name = 'Timeout'; throw e;
+  })]);
 }
-
-async function attempt(name, audio) {
-  var result = { name: name, peak: 0 }, stream;
-  verdict('Keep talking... (' + name + ')', 'busy');
-  try { stream = await open(audio); }
-  catch (e) { result.error = e.name + ': ' + e.message; result.final = /NotAllowed|Security|Timeout/.test(e.name); log('x ' + name + ' -> ' + result.error); return result; }
-
-  var track = stream.getAudioTracks()[0];
-  var set = track.getSettings ? track.getSettings() : {};
-  result.label = track.label;
-  result.muted = track.muted;
-
-  var source = ctx.createMediaStreamSource(stream), an = ctx.createAnalyser();
-  an.fftSize = 2048; source.connect(an);
-  var buf = new Float32Array(an.fftSize), chunks = [], rec = null;
-  try {
-    rec = new MediaRecorder(stream);
-    rec.ondataavailable = function (e) { if (e.data && e.data.size) chunks.push(e.data); };
-    rec.start();
-  } catch (e) { result.recorder = e.name; rec = null; }
-
-  var end = Date.now() + LISTEN_MS;
-  while (Date.now() < end) {
-    an.getFloatTimeDomainData(buf);
-    var peak = 0;
-    for (var i = 0; i < buf.length; i++) peak = Math.max(peak, Math.abs(buf[i]));
-    result.peak = Math.max(result.peak, peak);
-    show(peak);
-    $('level').textContent = 'Level: ' + peak.toFixed(4) + '   loudest: ' + result.peak.toFixed(4);
-    await wait(50);
-  }
-  if (rec) {
-    await Promise.race([new Promise(function (r) { rec.onstop = r; rec.stop(); }), wait(2000)]);
-    if (chunks.length) result.blob = new Blob(chunks, { type: rec.mimeType });
-  }
-  result.muted = result.muted && track.muted;
-  result.ended = track.readyState === 'ended';
-  source.disconnect();
-  stream.getTracks().forEach(function (t) { t.stop(); });
-  log((result.peak >= HEARD ? '+ ' : '- ') + name + ' -> loudest ' + result.peak.toFixed(4) +
-      ' | "' + (track.label || 'no name') + '" | ' + (set.sampleRate || '?') + ' Hz' +
-      (result.muted ? ' | MUTED BY TV' : '') + (result.ended ? ' | CLOSED BY TV' : '') +
-      (result.recorder ? ' | recorder: ' + result.recorder : ''));
-  return result;
-}
-
-async function run() {
-  $('start').disabled = true; $('replay').disabled = true; $('log').textContent = ''; recording = null;
-  var tizen = (navigator.userAgent.match(/Tizen [\d.]+/) || ['not a Samsung TV'])[0];
-  var chrome = (navigator.userAgent.match(/Chrome\/\d+/) || ['?'])[0];
-  log('System: ' + tizen + ', ' + chrome + ', secure page: ' + window.isSecureContext);
-  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-    verdict('This browser offers no microphone at all.', 'bad'); log('CODE: NO-API'); done(); return;
-  }
+async function wake() {
   ctx = ctx || new (window.AudioContext || window.webkitAudioContext)();
   await Promise.race([ctx.resume(), wait(2000)]);
-  log('Audio engine: ' + ctx.state);
-
-  var raw = { echoCancellation: false, noiseSuppression: false, autoGainControl: false };
-  var results = [await attempt('standard', true)];
-  // A refusal or no answer won't change on a retry, so only retry the other failures.
-  if (!results[0].final && results[0].peak < HEARD) results.push(await attempt('no sound processing', raw));
-  if (!results[0].final && results[results.length - 1].peak < HEARD) {
-    var mics = [];
-    try {
-      mics = (await navigator.mediaDevices.enumerateDevices()).filter(function (d) { return d.kind === 'audioinput'; });
-    } catch (e) { log('Listing microphones failed: ' + e.name); }
-    log('Microphones listed by the TV: ' + mics.length);
-    for (var i = 0; i < mics.length; i++) {
-      var r = await attempt('mic ' + (i + 1) + ' of ' + mics.length, Object.assign({ deviceId: { exact: mics[i].deviceId } }, raw));
-      results.push(r);
-      if (r.peak >= HEARD) break;
-    }
-  }
-
-  show(0);
-  var best = results.reduce(function (a, b) { return b.peak > a.peak ? b : a; });
-  recording = best.blob || null;
-  var opened = results.filter(function (r) { return !r.error; });
-  if (best.peak >= HEARD) { verdict('YES - the TV hears you.', 'good'); log('CODE: HEARD ' + best.peak.toFixed(3)); }
-  else if (!opened.length) { verdict('The microphone would not open.', 'bad'); log('CODE: FAILED ' + results[0].error); }
-  else if (ctx.state !== 'running') { verdict('The test could not measure sound.', 'bad'); log('CODE: ENGINE-' + ctx.state); }
-  else if (best.peak < SILENT) { verdict('The microphone opened, but sends only silence.', 'bad'); log('CODE: SILENT' + (opened.some(function (r) { return r.muted; }) ? ' MUTED' : '')); }
-  else { verdict('Something very faint came through. Try again, louder.', 'busy'); log('CODE: FAINT ' + best.peak.toFixed(4)); }
-  done();
 }
-function done() { $('start').disabled = false; $('replay').disabled = !recording; (recording ? $('replay') : $('start')).focus(); }
 
-$('start').onclick = function () {
-  run().catch(function (e) { verdict('The test itself broke.', 'bad'); log('CODE: BROKE ' + e.name + ': ' + e.message); done(); });
-};
-$('replay').onclick = function () {
-  $('player').src = URL.createObjectURL(recording);
-  $('player').play().catch(function (e) { log('Playback failed: ' + e.name); });
-};
+async function find() {
+  $('log').textContent = '';
+  log('System: ' + (navigator.userAgent.match(/Tizen [\d.]+/) || ['not a Samsung TV'])[0] + ', ' +
+      (navigator.userAgent.match(/Chrome\/\d+/) || ['?'])[0]);
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { say('This browser offers no microphone.', 'bad'); log('CODE: NO-API'); return; }
+  await wake();
+  say('Allow the microphone if the TV asks.', 'busy');
+  // Names are hidden until the microphone has been allowed once.
+  stop(await open(true));
+  var mics = (await navigator.mediaDevices.enumerateDevices()).filter(function (d) { return d.kind === 'audioinput'; });
+  if (!mics.length) { say('The TV lists no microphones.', 'bad'); log('CODE: NO-MICS'); return; }
+  $('mics').innerHTML = '';
+  // Built-in first, since it is the one known to work.
+  mics.sort(function (a, b) { return /built/i.test(b.label) - /built/i.test(a.label); });
+  mics.forEach(function (m, i) {
+    var b = document.createElement('button');
+    b.textContent = 'Test ' + (i + 1) + ': ' + (m.label || 'microphone ' + (i + 1));
+    b.onclick = function () { guard(function () { return test(m, i + 1); }); };
+    $('mics').appendChild(b);
+  });
+  say('Choose a microphone to test.');
+}
+
+async function test(mic, number) {
+  await wake();
+  take = null;
+  var remote = /bluetooth|remote/i.test(mic.label), notes = [];
+  say('Opening the microphone...', 'busy');
+  var stream = await open(Object.assign({ deviceId: { exact: mic.deviceId } }, RAW));
+  var track = stream.getAudioTracks()[0];
+  var began = Date.now(), at = function (what) { notes.push(what + ' at ' + ((Date.now() - began) / 1000).toFixed(1) + 's'); };
+  track.onmute = function () { at('muted'); };
+  track.onunmute = function () { at('unmuted'); };
+  track.onended = function () { at('closed by TV'); };
+  var hid = function () { at(document.hidden ? 'page hidden' : 'page shown'); }, blur = function () { at('page lost focus'); };
+  document.addEventListener('visibilitychange', hid); window.addEventListener('blur', blur);
+
+  // Keep the raw samples, so playback does not depend on the TV's recording formats.
+  var source = ctx.createMediaStreamSource(stream), tap = ctx.createScriptProcessor(4096, 1, 1), chunks = [];
+  tap.onaudioprocess = function (e) {
+    var d = new Float32Array(e.inputBuffer.getChannelData(0));
+    chunks.push(d); meter(loudest(d));
+  };
+  source.connect(tap); tap.connect(ctx.destination);
+
+  var count = async function (text, ms) {
+    for (var left = ms / 1000; left > 0; left--) { say(text + '  ' + left, 'busy'); await wait(1000); }
+  };
+  var split = 0;
+  if (remote) await count('HOLD the mic button on the remote and talk.', HOLD_MS);
+  else {
+    await count('Stay quiet...', QUIET_MS);
+    split = chunks.length;
+    await count('Now TALK from your seat.', TALK_MS);
+  }
+  source.disconnect(); tap.disconnect(); stop(stream); meter(0);
+  document.removeEventListener('visibilitychange', hid); window.removeEventListener('blur', blur);
+
+  var all = join(chunks), quiet = join(chunks.slice(0, split));
+  take = { samples: all, rate: ctx.sampleRate, peak: loudest(all) };
+  draw(all, quiet.length);
+  log('Test ' + number + ' "' + (mic.label || 'no name') + '": loudest ' + take.peak.toFixed(4) +
+      ', ' + (all.length / ctx.sampleRate).toFixed(1) + 's recorded' + (notes.length ? ', ' + notes.join(', ') : ''));
+  if (!all.length) { say('The TV delivered no sound data.', 'bad'); log('CODE ' + number + ': NO-DATA engine ' + ctx.state); }
+  else if (take.peak < SILENT) { say('This microphone sends only silence.', 'bad'); log('CODE ' + number + ': SILENT'); }
+  else if (remote) { say('Sound came through! Play it back.', 'good'); log('CODE ' + number + ': REMOTE-HEARD ' + take.peak.toFixed(3)); }
+  else {
+    // Skip the first half second of each part: opening clicks, and the time it takes to start talking.
+    var skip = Math.round(ctx.sampleRate / 2), room = rms(quiet.subarray(skip)), voice = rms(all.subarray(quiet.length + skip));
+    var gap = db(voice) - db(room);
+    if (gap >= CLEAR_DB) say('Your voice stands out clearly. Play it back.', 'good');
+    else say('Sound came through, but close to the room noise.', 'busy');
+    log('CODE ' + number + ': ' + (gap >= CLEAR_DB ? 'CLEAR' : 'NOISY') + ' voice ' + db(voice).toFixed(0) + ' dB, room ' + db(room).toFixed(0) + ' dB, gap ' + gap.toFixed(0));
+  }
+}
+
+function join(parts) {
+  var n = parts.reduce(function (s, p) { return s + p.length; }, 0), out = new Float32Array(n), o = 0;
+  parts.forEach(function (p) { out.set(p, o); o += p.length; });
+  return out;
+}
+function loudest(a) { var p = 0; for (var i = 0; i < a.length; i++) p = Math.max(p, Math.abs(a[i])); return p; }
+function rms(a) { var s = 0; for (var i = 0; i < a.length; i++) s += a[i] * a[i]; return a.length ? Math.sqrt(s / a.length) : 0; }
+function draw(a, split) {
+  var c = $('wave'), g = c.getContext('2d'), top = loudest(a) || 1, step = a.length / c.width;
+  g.clearRect(0, 0, c.width, c.height);
+  for (var x = 0; x < c.width; x++) {
+    var h = Math.max(1, loudest(a.subarray(Math.floor(x * step), Math.floor((x + 1) * step))) / top * (c.height - 10));
+    g.fillStyle = x * step < split ? '#7d8996' : '#5fe08a';
+    g.fillRect(x, (c.height - h) / 2, 1, h);
+  }
+}
+// The microphone is quiet, so bring the recording up to a normal listening level.
+function boost() { return Math.min(40, 0.8 / take.peak); }
+
+async function play1() {
+  await wake();
+  var b = ctx.createBuffer(1, take.samples.length, take.rate), s = ctx.createBufferSource(), v = ctx.createGain();
+  b.copyToChannel(take.samples, 0); s.buffer = b; v.gain.value = boost();
+  s.connect(v); v.connect(ctx.destination);
+  say('Playing back...', 'busy');
+  await Promise.race([new Promise(function (r) { s.onended = r; s.start(); }), wait(b.duration * 1000 + 2000)]);
+  say('Did you hear your voice?'); log('Playback 1: finished, volume x' + boost().toFixed(0));
+}
+async function play2() {
+  var a = take.samples, k = boost(), v = new DataView(new ArrayBuffer(44 + a.length * 2));
+  var str = function (o, t) { for (var i = 0; i < t.length; i++) v.setUint8(o + i, t.charCodeAt(i)); };
+  str(0, 'RIFF'); v.setUint32(4, 36 + a.length * 2, true); str(8, 'WAVEfmt '); v.setUint32(16, 16, true);
+  v.setUint16(20, 1, true); v.setUint16(22, 1, true); v.setUint32(24, take.rate, true); v.setUint32(28, take.rate * 2, true);
+  v.setUint16(32, 2, true); v.setUint16(34, 16, true); str(36, 'data'); v.setUint32(40, a.length * 2, true);
+  for (var i = 0; i < a.length; i++) v.setInt16(44 + i * 2, Math.max(-1, Math.min(1, a[i] * k)) * 32767, true);
+  var p = $('player'); p.src = URL.createObjectURL(new Blob([v.buffer], { type: 'audio/wav' }));
+  say('Playing back...', 'busy');
+  await p.play();
+  await Promise.race([new Promise(function (r) { p.onended = r; }), wait(a.length / take.rate * 1000 + 3000)]);
+  say('Did you hear your voice?'); log('Playback 2: finished');
+}
+
+async function guard(job) {
+  if (busy) return;
+  lock(true);
+  try { await job(); }
+  catch (e) { say('That did not work.', 'bad'); log('CODE: FAILED ' + e.name + ': ' + e.message); }
+  lock(false);
+  var next = take && take.peak >= SILENT ? $('play1') : document.querySelector('#mics button');
+  if (next) next.focus();
+}
+$('find').onclick = function () { guard(find); };
+$('play1').onclick = function () { guard(play1); };
+$('play2').onclick = function () { guard(play2); };
 // Shows whether any remote button, including the mic button, reaches a page.
 window.addEventListener('keydown', function (e) {
-  if ([13, 37, 38, 39, 40].indexOf(e.keyCode) < 0) log('Remote button reached the page: ' + (e.key || '?') + ' (' + e.keyCode + ')');
-  if (e.keyCode === 37 || e.keyCode === 39) {
-    var other = document.activeElement === $('start') ? $('replay') : $('start');
-    if (!other.disabled) other.focus();
-  }
+  if ([13, 37, 38, 39, 40].indexOf(e.keyCode) < 0 && !e.repeat) log('Remote button reached the page: ' + (e.key || '?') + ' (' + e.keyCode + ')');
 });
 </script>
 </body>
