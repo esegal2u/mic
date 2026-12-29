@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>TV microphone test</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 3vh 4vw; background: #10141a; color: #eef2f6;
+         font: 2.6vh/1.45 system-ui, -apple-system, sans-serif; }
+  h1 { font-size: 4vh; margin: 0 0 2vh; }
+  button { font: inherit; font-size: 3.4vh; font-weight: 600; padding: 1.6vh 3vw; margin-right: 1vw;
+           border: .5vh solid transparent; border-radius: 1.2vh; background: #2f7de1; color: #fff; }
+  button:focus { outline: none; border-color: #fff; }
+  button:disabled { background: #3a434f; color: #98a4b1; }
+  #verdict { font-size: 4.4vh; font-weight: 700; margin: 2.5vh 0 1.5vh; min-height: 6vh; }
+  .good { color: #5fe08a; } .bad { color: #ff8f7a; } .busy { color: #ffd36b; }
+  #bar { height: 5vh; background: #232b35; border-radius: 1vh; overflow: hidden; }
+  #fill { height: 100%; width: 0; background: #5fe08a; }
+  #level { margin: .8vh 0 2vh; color: #b5c0cc; }
+  pre { font: 2.1vh/1.5 ui-monospace, Menlo, monospace; white-space: pre-wrap; margin: 0;
+        background: #1a212a; border-radius: 1vh; padding: 1.6vh 1.6vw; }
+</style>
+</head>
+<body>
+<h1>TV microphone test</h1>
+<button id="start" autofocus>Start test</button><button id="replay" disabled>Play back my voice</button>
+<div id="verdict">Press OK on "Start test", then keep talking.</div>
+<div id="bar"><div id="fill"></div></div>
+<div id="level">Level: -</div>
+<pre id="log"></pre>
+<audio id="player"></audio>
+<script>
+'use strict';
+var $ = function (id) { return document.getElementById(id); };
+var LISTEN_MS = 5000;      // how long each attempt listens
+var ASK_MS = 30000;        // how long to wait for the permission answer
+var HEARD = 0.01;          // peak above this counts as sound
+var SILENT = 0.0001;       // peak below this is digital silence, not a quiet room
+var ctx = null, recording = null;
+
+function log(line) { $('log').textContent += line + '\n'; window.scrollTo(0, document.body.scrollHeight); }
+function verdict(text, cls) { $('verdict').textContent = text; $('verdict').className = cls || ''; }
+function wait(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+function show(peak) {
+  // Logarithmic, so quiet speech still visibly moves the bar.
+  var db = 20 * Math.log10(Math.max(peak, 0.00001));
+  $('fill').style.width = Math.max(0, Math.min(100, (db + 70) / 70 * 100)) + '%';
+}
+
+function open(audio) {
+  var late = false;
+  var ask = navigator.mediaDevices.getUserMedia({ audio: audio, video: false }).then(function (s) {
+    if (late) s.getTracks().forEach(function (t) { t.stop(); });
+    return s;
+  });
+  var limit = wait(ASK_MS).then(function () {
+    late = true;
+    var e = new Error('no answer from the TV after ' + ASK_MS / 1000 + ' seconds'); e.name = 'Timeout'; throw e;
+  });
+  return Promise.race([ask, limit]);
+}
+
+async function attempt(name, audio) {
+  var result = { name: name, peak: 0 }, stream;
+  verdict('Keep talking... (' + name + ')', 'busy');
+  try { stream = await open(audio); }
+  catch (e) { result.error = e.name + ': ' + e.message; result.final = /NotAllowed|Security|Timeout/.test(e.name); log('x ' + name + ' -> ' + result.error); return result; }
+
+  var track = stream.getAudioTracks()[0];
+  var set = track.getSettings ? track.getSettings() : {};
+  result.label = track.label;
+  result.muted = track.muted;
+
+  var source = ctx.createMediaStreamSource(stream), an = ctx.createAnalyser();
+  an.fftSize = 2048; source.connect(an);
+  var buf = new Float32Array(an.fftSize), chunks = [], rec = null;
+  try {
+    rec = new MediaRecorder(stream);
+    rec.ondataavailable = function (e) { if (e.data && e.data.size) chunks.push(e.data); };
+    rec.start();
+  } catch (e) { result.recorder = e.name; rec = null; }
+
+  var end = Date.now() + LISTEN_MS;
+  while (Date.now() < end) {
+    an.getFloatTimeDomainData(buf);
+    var peak = 0;
+    for (var i = 0; i < buf.length; i++) peak = Math.max(peak, Math.abs(buf[i]));
+    result.peak = Math.max(result.peak, peak);
+    show(peak);
+    $('level').textContent = 'Level: ' + peak.toFixed(4) + '   loudest: ' + result.peak.toFixed(4);
+    await wait(50);
+  }
+  if (rec) {
+    await Promise.race([new Promise(function (r) { rec.onstop = r; rec.stop(); }), wait(2000)]);
+    if (chunks.length) result.blob = new Blob(chunks, { type: rec.mimeType });
+  }
+  result.muted = result.muted && track.muted;
+  result.ended = track.readyState === 'ended';
+  source.disconnect();
+  stream.getTracks().forEach(function (t) { t.stop(); });
+  log((result.peak >= HEARD ? '+ ' : '- ') + name + ' -> loudest ' + result.peak.toFixed(4) +
+      ' | "' + (track.label || 'no name') + '" | ' + (set.sampleRate || '?') + ' Hz' +
+      (result.muted ? ' | MUTED BY TV' : '') + (result.ended ? ' | CLOSED BY TV' : '') +
+      (result.recorder ? ' | recorder: ' + result.recorder : ''));
+  return result;
+}
+
+async function run() {
+  $('start').disabled = true; $('replay').disabled = true; $('log').textContent = ''; recording = null;
+  var tizen = (navigator.userAgent.match(/Tizen [\d.]+/) || ['not a Samsung TV'])[0];
+  var chrome = (navigator.userAgent.match(/Chrome\/\d+/) || ['?'])[0];
+  log('System: ' + tizen + ', ' + chrome + ', secure page: ' + window.isSecureContext);
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    verdict('This browser offers no microphone at all.', 'bad'); log('CODE: NO-API'); done(); return;
+  }
+  ctx = ctx || new (window.AudioContext || window.webkitAudioContext)();
+  await Promise.race([ctx.resume(), wait(2000)]);
+  log('Audio engine: ' + ctx.state);
+
+  var raw = { echoCancellation: false, noiseSuppression: false, autoGainControl: false };
+  var results = [await attempt('standard', true)];
+  // A refusal or no answer won't change on a retry, so only retry the other failures.
+  if (!results[0].final && results[0].peak < HEARD) results.push(await attempt('no sound processing', raw));
+  if (!results[0].final && results[results.length - 1].peak < HEARD) {
+    var mics = [];
+    try {
+      mics = (await navigator.mediaDevices.enumerateDevices()).filter(function (d) { return d.kind === 'audioinput'; });
+    } catch (e) { log('Listing microphones failed: ' + e.name); }
+    log('Microphones listed by the TV: ' + mics.length);
+    for (var i = 0; i < mics.length; i++) {
+      var r = await attempt('mic ' + (i + 1) + ' of ' + mics.length, Object.assign({ deviceId: { exact: mics[i].deviceId } }, raw));
+      results.push(r);
+      if (r.peak >= HEARD) break;
+    }
+  }
+
+  show(0);
+  var best = results.reduce(function (a, b) { return b.peak > a.peak ? b : a; });
+  recording = best.blob || null;
+  var opened = results.filter(function (r) { return !r.error; });
+  if (best.peak >= HEARD) { verdict('YES - the TV hears you.', 'good'); log('CODE: HEARD ' + best.peak.toFixed(3)); }
+  else if (!opened.length) { verdict('The microphone would not open.', 'bad'); log('CODE: FAILED ' + results[0].error); }
+  else if (ctx.state !== 'running') { verdict('The test could not measure sound.', 'bad'); log('CODE: ENGINE-' + ctx.state); }
+  else if (best.peak < SILENT) { verdict('The microphone opened, but sends only silence.', 'bad'); log('CODE: SILENT' + (opened.some(function (r) { return r.muted; }) ? ' MUTED' : '')); }
+  else { verdict('Something very faint came through. Try again, louder.', 'busy'); log('CODE: FAINT ' + best.peak.toFixed(4)); }
+  done();
+}
+function done() { $('start').disabled = false; $('replay').disabled = !recording; (recording ? $('replay') : $('start')).focus(); }
+
+$('start').onclick = function () {
+  run().catch(function (e) { verdict('The test itself broke.', 'bad'); log('CODE: BROKE ' + e.name + ': ' + e.message); done(); });
+};
+$('replay').onclick = function () {
+  $('player').src = URL.createObjectURL(recording);
+  $('player').play().catch(function (e) { log('Playback failed: ' + e.name); });
+};
+// Shows whether any remote button, including the mic button, reaches a page.
+window.addEventListener('keydown', function (e) {
+  if ([13, 37, 38, 39, 40].indexOf(e.keyCode) < 0) log('Remote button reached the page: ' + (e.key || '?') + ' (' + e.keyCode + ')');
+  if (e.keyCode === 37 || e.keyCode === 39) {
+    var other = document.activeElement === $('start') ? $('replay') : $('start');
+    if (!other.disabled) other.focus();
+  }
+});
+</script>
+</body>
+</html>
